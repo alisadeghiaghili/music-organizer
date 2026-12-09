@@ -52,19 +52,15 @@ DEFAULTS = {
     ],
 
     # Paths
+    # MUSIC_ORG_CONFIG_DIR (env) relocates the config directory before the
+    # file is loaded (see _load_file).
     "config_dir": str(Path.home() / ".music-organizer"),
-    "fpcalc_filename": "fpcalc.exe" if os.name == "nt" else "fpcalc",
 
-    # Chromaprint — mirror of fpcalc_installer.FPCALC_URLS (kept for the
-    # documented config surface; the installer is the source of truth).
-    "fpcalc_version": "1.6.1",
-    "fpcalc_urls": {
-        "windows-amd64": "https://github.com/acoustid/chromaprint/releases/download/v1.6.1/chromaprint-fpcalc-1.6.1-windows-x86_64.zip",
-        "macos-x86_64": "https://github.com/acoustid/chromaprint/releases/download/v1.6.1/chromaprint-fpcalc-1.6.1-macos-x86_64.tar.gz",
-        "macos-arm64": "https://github.com/acoustid/chromaprint/releases/download/v1.6.1/chromaprint-fpcalc-1.6.1-macos-arm64.tar.gz",
-        "linux-x86_64": "https://github.com/acoustid/chromaprint/releases/download/v1.6.1/chromaprint-fpcalc-1.6.1-linux-x86_64.tar.gz",
-        "linux-arm64": "https://github.com/acoustid/chromaprint/releases/download/v1.6.1/chromaprint-fpcalc-1.6.1-linux-arm64.tar.gz",
-    },
+    # Chromaprint — the installer module (fpcalc_installer.py) is the single
+    # source of truth for the fpcalc version and download URLs; this file used
+    # to carry a hand-copied mirror that could drift from it. Only the binary
+    # name is configurable here.
+    "fpcalc_filename": "fpcalc.exe" if os.name == "nt" else "fpcalc",
 
     # Merge settings
     "merge_similar_albums": True,
@@ -103,6 +99,12 @@ class Config:
         return Path(self._data["config_dir"]) / "config.json"
 
     def _load_file(self):
+        # MUSIC_ORG_CONFIG_DIR must be honoured *before* the config file is
+        # located, otherwise relocating the directory via env would still read
+        # (and later write) the default ~/.music-organizer/config.json.
+        env_dir = os.environ.get("MUSIC_ORG_CONFIG_DIR")
+        if env_dir:
+            self._data["config_dir"] = env_dir
         path = self._config_path()
         if path.exists():
             try:
@@ -158,10 +160,6 @@ class Config:
     @property
     def supported_extensions(self) -> set:
         return set(self._data["supported_extensions"])
-
-    @property
-    def is_mp3(self):
-        return lambda ext: ext.lower() == ".mp3"
 
     def __getitem__(self, key):
         return self._data[key]

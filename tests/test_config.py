@@ -36,10 +36,11 @@ class TestUserAgent:
 
     def test_fpcalc_installer_user_agent_uses_release_version(self):
         # The fpcalc downloader has its own UA header — it must track __version__
-        # too (it previously hardcoded MusicOrganizer/2.0).
+        # too (it previously hardcoded MusicOrganizer/2.0). The request is built
+        # in _fetch_and_extract (the download worker).
         import inspect
         import fpcalc_installer
-        src = inspect.getsource(fpcalc_installer.download_fpcalc)
+        src = inspect.getsource(fpcalc_installer._fetch_and_extract)
         assert "__version__" in src
         assert "MusicOrganizer/2.0" not in src
 

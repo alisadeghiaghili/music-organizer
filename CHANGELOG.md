@@ -4,6 +4,85 @@ All notable changes to this project are documented here.
 
 ---
 
+## [2.6.4] — 2026-12-09
+
+A reliability release: a critical audit of the whole codebase turned up a
+class of bugs that corrupted or silently lost user data. All are fixed, each
+pinned by a regression test (202 tests, coverage gate now enforced in CI).
+
+### Fixed
+
+- **Tag writing no longer corrupts non-ID3 containers.** `write_tags`
+  dispatched by file extension and fell through to the ID3 writer for
+  anything unknown. `mutagen`'s `ID3.save` writes an ID3v2 header at offset 0
+  of *whatever file it is given* — so `.opus` (Ogg), `.ape`, `.wma`, and even
+  `.wav`/`.aiff` files came back with the container magic overwritten and
+  unreadable by every player. Writing is now dispatched by container: MP3
+  (ID3), FLAC/OGG/Opus (Vorbis comments — Opus had no writer at all before),
+  M4A (MP4 atoms); everything else is refused with a log line instead of
+  being corrupted.
+- **M4A track/disc numbers actually work now.** Reading looked only at the
+  non-standard `\xa9trk`/`\xa9disk` string atoms; real-world M4A files (iTunes,
+  ffmpeg, every encoder) store the native `trkn`/`disk` numeric atoms, so the
+  track number of essentially every real M4A was read as empty — and the tags
+  written back used the atom players ignore. Both directions now use the
+  native atoms (string atoms remain a read fallback), and the MP4 writer
+  wipes stale managed atoms like the FLAC/OGG writers always did (never
+  touching existing embedded cover art).
+- **The webview GUI's "Enable fingerprinting" could never report success.**
+  `download_fpcalc` invokes `done_cb(path)`; the web GUI's callback was
+  declared without the argument, raising `TypeError` *inside* the installer's
+  try-block — which swallowed it and reported the successful install as a
+  failure. The callback signature is fixed, `done_cb` now runs outside the
+  error-handling block (a caller-callback bug can no longer masquerade as a
+  download error), and the installer no longer claims a binary is installed
+  when the post-install status check disagrees.
+- **MusicBrainz client: no more global lock during network I/O.** `mb_get`
+  held its rate-limit lock across `urlopen` *and* the retry sleep, so one
+  slow/hung request blocked every other caller. The lock now only reserves
+  the rate-limit slot. HTTP 429/5xx responses retry with `Retry-After`
+  backoff instead of being indistinguishable from "no match found".
+- **`safe()` no longer emits Windows-reserved device names** (`CON`, `NUL`,
+  `COM1`, …) that make a whole album folder uncreatable; such names get a
+  `_` prefix.
+- **The webview module is importable without the `webview` runtime** (lazy
+  import) — which is how the callback bug above survived: every headless CI
+  job skipped the module entirely. It is now a real console script
+  (`music-organizer-web`) and covered by the entry-point smoke test.
+
+### Changed
+
+- **Config surface is honest again.** Dead keys removed (`is_mp3` property,
+  the `fpcalc_urls`/`fpcalc_version` mirror that could drift from the
+  installer — the installer is the single source of truth). Declared-but-never-read
+  keys are now wired: `lastfm_api_url`, `acoustid_api_url`, `cover_filename`,
+  `fpcalc_filename`, and `config_dir` (the API cache lives under it).
+  `MUSIC_ORG_CONFIG_DIR` now relocates the config file itself, not just values
+  loaded from it.
+- **The fpcalc hash table was removed, not faked.** Every `FPCALC_HASHES`
+  entry was `None` (the "verification" was a no-op) and its comment still
+  said v1.6.0 while the version is 1.6.1. Integrity now rests on HTTPS from
+  the official chromaprint release assets; a half-populated table would have
+  been a false guarantee.
+- **Smaller core fixes:** `fetch_lyrics` returns its documented tuple shape
+  on cache hits (JSON round-trips turned it into a list); `_mb_genres`
+  tolerates MusicBrainz sending explicit `null` genres/tags; the dead
+  duplicate-query branch in `search_mb` is gone; the AcoustID path's leftover
+  `9999` year sentinel became a proper `None` check; `safe()` output is
+  re-trimmed after truncation; the API cache directory is cleaned lazily on
+  first write instead of at import time (importing `music_core` no longer
+  touches the filesystem).
+- **CLI:** the keyboard listener now waits on the shared stop flag (it was
+  waiting on a freshly allocated `Event` each iteration, so `S` could be
+  missed); `run()` resets the pause/stop events in place instead of
+  re-binding new globals mid-run; `--install-deps` resolves `requirements.txt`
+  next to the module instead of the cwd.
+- **CI enforces the coverage gate.** `fail_under = 70` existed only in
+  `pyproject.toml` and was never run; the test workflow now runs with
+  `--cov` (actual coverage: 75%).
+
+---
+
 ## [2.6.3] — 2026-09-16
 
 ### Fixed
