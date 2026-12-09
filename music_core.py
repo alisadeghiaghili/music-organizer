@@ -11,7 +11,7 @@ Features:
   • Multi-format support: MP3, FLAC, OGG, M4A, WAV, AIFF, Opus, APE, WMA
 """
 
-import os, re, sys, time, shutil, json, subprocess, urllib.request, urllib.parse, threading, base64, hashlib
+import os, re, sys, time, shutil, json, subprocess, urllib.request, urllib.parse, urllib.error, threading, base64, hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from mutagen import File as MutagenFile
@@ -22,6 +22,7 @@ from mutagen.id3 import (
 )
 from mutagen.flac import FLAC, FLACNoHeaderError, Picture
 from mutagen.oggvorbis import OggVorbis
+from mutagen.oggopus import OggOpus
 from mutagen.mp4 import MP4, MP4Tags, MP4Cover
 from mutagen.wave import WAVE
 from mutagen.aiff import AIFF
@@ -33,7 +34,9 @@ from matching import (
     normalize_album_key as _normalize_album_key_unicode,
     normalize_artist_key as _normalize_artist_key_unicode,
     pick_best_recording,
+    score_release_for_library,
     select_best_release,
+    should_accept_release,
 )
 
 _cfg = get_config()
@@ -46,7 +49,10 @@ _last_mb  = 0.0
 _mb_lock  = threading.Lock()
 
 # ── API Response Cache ───────────────────────────────────────────────────────────────
-_CACHE_DIR = Path.home() / ".music-organizer" / "cache"
+# Lives under the configured config_dir (falls back to the historical default).
+# Cleanup is lazy (on first cache write) — importing this module must not touch
+# the filesystem.
+_CACHE_DIR = Path(_cfg.get("config_dir") or (Path.home() / ".music-organizer")) / "cache"
 _CACHE_TTL = 86400  # 24 hours
 _CACHE_MAX_FILES = 1000  # Maximum cache files before cleanup
 
@@ -93,6 +99,7 @@ def _cache_set(key, response):
     the cache is a best-effort speed-up, never a reason to break a run.
     """
     try:
+        _cache_cleanup()
         _CACHE_DIR.mkdir(parents=True, exist_ok=True)
         cache_file = _CACHE_DIR / f"{key}.json"
         if isinstance(response, (bytes, bytearray)):
@@ -112,14 +119,17 @@ def _make_cache_key(endpoint, params):
     param_str = urllib.parse.urlencode(sorted(params.items()))
     return f"{endpoint}_{hashlib.md5(param_str.encode()).hexdigest()[:12]}"
 
-# Clean up old cache on startup
-_cache_cleanup()
-
 
 # ── MusicBrainz helpers ─────────────────────────────────────────────────────
 
 def mb_get(endpoint, params, retries=1):
-    """Fetch from MusicBrainz with rate limiting, caching, and retry."""
+    """Fetch from MusicBrainz with rate limiting, caching, and retry.
+
+    The rate-limit slot is reserved under ``_mb_lock``, but the network I/O
+    happens *outside* the lock — the old code held the lock across
+    ``urlopen`` and the retry sleep, so one slow request blocked every other
+    caller. HTTP 429/503 honour MusicBrainz's ``Retry-After`` when present.
+    """
     cache_key = _make_cache_key(endpoint, params)
     cached = _cache_get(cache_key)
     if cached is not None:
@@ -128,25 +138,39 @@ def mb_get(endpoint, params, retries=1):
     global _last_mb
     rate_gap = float(_cfg.get("mb_rate_limit_seconds", 1.1))
     timeout = int(_cfg.get("request_timeout", 10))
+    url = f"{MB_BASE}/{endpoint}?" + urllib.parse.urlencode({**params, "fmt": "json"})
+
     for attempt in range(retries + 1):
+        # Reserve the rate-limit slot under the lock; do the I/O outside it.
         with _mb_lock:
             gap = rate_gap - (time.time() - _last_mb)
             if gap > 0:
                 time.sleep(gap)
-            url = f"{MB_BASE}/{endpoint}?" + urllib.parse.urlencode({**params, "fmt": "json"})
-            req = urllib.request.Request(url, headers=HEADERS)
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as r:
-                    _last_mb = time.time()
-                    data = json.loads(r.read().decode())
-                    _cache_set(cache_key, data)
-                    return data
-            except Exception:
-                _last_mb = time.time()
-                if attempt < retries:
-                    time.sleep(2)
-                    continue
-                return None
+            _last_mb = time.time()
+        req = urllib.request.Request(url, headers=HEADERS)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode())
+                _cache_set(cache_key, data)
+                return data
+        except urllib.error.HTTPError as e:
+            # MusicBrainz rate-limits aggressive clients and 5xx means a
+            # transient server-side problem — back off and retry those; any
+            # other HTTP status (404, 400, …) will not fix itself.
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+                retry_after = e.headers.get("Retry-After") if e.headers else None
+                try:
+                    wait = float(retry_after) if retry_after else 2.0 * (attempt + 1)
+                except (TypeError, ValueError):
+                    wait = 2.0 * (attempt + 1)
+                time.sleep(min(max(wait, 0.0), 30.0))
+                continue
+            return None
+        except Exception:
+            if attempt < retries:
+                time.sleep(2)
+                continue
+            return None
     return None
 
 
@@ -220,8 +244,10 @@ def _mb_query_parts(artist, title, album=""):
 def _mb_genres(rec, rel):
     genres = []
     for src in (rec, rel or {}):
-        for g in src.get("genres", []) + src.get("tags", []):
-            name = g.get("name", "").strip().title()
+        # `or []` — MusicBrainz may send an explicit null, which .get(key, [])
+        # does not replace (the default only applies to a missing key).
+        for g in (src.get("genres") or []) + (src.get("tags") or []):
+            name = str(g.get("name", "")).strip().title()
             if name and name not in genres:
                 genres.append(name)
     return genres[:4]
@@ -272,11 +298,11 @@ def search_mb(artist, title, album=""):
         recordings = _search(primary)
     if not recordings and album:
         # Album-constrained search can miss on remaster/deluxe tags.
+        # (When album is empty the primary query already *is* the fallback —
+        # repeating it would only hit the cache with the same empty result.)
         fallback = _mb_query_parts(artist, title, "")
         if fallback:
             recordings = _search(fallback)
-    if not recordings and not album:
-        recordings = _search(_mb_query_parts(artist, title, ""))
 
     if not recordings:
         return None
@@ -314,8 +340,6 @@ def search_mb(artist, title, album=""):
             releases, desired_album=album or "", prefer_oldest=prefer_oldest
         )
         if rel is not None:
-            release_score = 0.0
-            from matching import score_release_for_library, should_accept_release
             release_score = score_release_for_library(
                 rel, desired_album=album or "", prefer_oldest=prefer_oldest
             )
@@ -380,7 +404,7 @@ def lastfm_genres(artist, title, api_key=None, retries=1):
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(
-                f"https://ws.audioscrobbler.com/2.0/?{params}", headers=HEADERS)
+                f"{_cfg['lastfm_api_url']}?{params}", headers=HEADERS)
             with urllib.request.urlopen(req, timeout=int(_cfg.get("request_timeout", 8))) as r:
                 data = json.loads(r.read().decode())
             tags = data.get("track", {}).get("toptags", {}).get("tag", [])
@@ -404,7 +428,8 @@ def fetch_lyrics(artist, title, album="", duration=0, retries=1):
     cache_key = _make_cache_key("lrclib", {"artist": artist, "title": title, "album": album})
     cached = _cache_get(cache_key)
     if cached is not None:
-        return cached
+        # JSON stores tuples as lists — restore the documented tuple shape.
+        return tuple(cached) if isinstance(cached, list) else cached
 
     params = urllib.parse.urlencode({
         "track_name": title,
@@ -516,8 +541,8 @@ def fetch_cover_art(release_id, size="large", retries=1):
 
 
 def save_folder_cover(album_dir: Path, img_bytes: bytes, overwrite=False):
-    """Save cover.jpg to album folder. Overwrites if overwrite=True."""
-    cover_path = album_dir / "cover.jpg"
+    """Save the album cover to the album folder. Overwrites if overwrite=True."""
+    cover_path = album_dir / _cfg.get("cover_filename", "cover.jpg")
     if not cover_path.exists() or overwrite:
         try:
             cover_path.write_bytes(img_bytes)
@@ -529,7 +554,7 @@ def save_folder_cover(album_dir: Path, img_bytes: bytes, overwrite=False):
 # ── fpcalc / AcoustID ────────────────────────────────────────────────────────────
 
 def find_fpcalc():
-    fname = "fpcalc.exe" if os.name == "nt" else "fpcalc"
+    fname = _cfg.get("fpcalc_filename") or ("fpcalc.exe" if os.name == "nt" else "fpcalc")
 
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
@@ -575,7 +600,7 @@ def acoustid_lookup(filepath, api_key=None, retries=1):
         return cached
 
     url = (
-        f"https://api.acoustid.org/v2/lookup?client={api_key}"
+        f"{_cfg['acoustid_api_url']}?client={api_key}"
         f"&duration={int(fp.get('duration', 0))}"
         f"&fingerprint={fp.get('fingerprint', '')}"
         "&meta=recordings+releases+tracks+releasegroups+compress"
@@ -609,7 +634,7 @@ def acoustid_lookup(filepath, api_key=None, retries=1):
         if rel is not None:
             release_id = rel.get("id", "")
             album = rel.get("title", "")
-            year  = str(yr) if yr != 9999 else ""
+            year = str(yr) if yr is not None else ""
             # Track only when the matched recording id actually appears in a
             # medium — never fabricated from the first track of the first medium.
             track = _track_number_in_mediums(recording_id, rel.get("mediums", []))
@@ -843,22 +868,52 @@ def _read_mp4_tags(path, empty):
         return empty
 
     tags = audio.tags or {}
-    track = str(tags.get("\xa9trk", [""])[0]) if "\xa9trk" in tags else ""
-    disc = str(tags.get("\xa9disk", [""])[0]) if "\xa9disk" in tags else ""
-    date = str(tags.get("\xa9day", [""])[0]) if "\xa9day" in tags else ""
+
+    def _first_str(key):
+        v = tags.get(key)
+        if isinstance(v, list) and v:
+            return str(v[0])
+        return str(v).strip() if v else ""
+
+    # Track/disc: prefer the native numeric atoms (``trkn``/``disk`` — a list
+    # of (position, total) tuples) that iTunes, ffmpeg and every other real
+    # encoder writes. The string atoms ``\xa9trk``/``\xa9disk`` are only a
+    # fallback for files that stored them that way; reading *only* those (the
+    # old behaviour) missed the track number of essentially every real M4A.
+    track = total_tracks = disc = disc_total = ""
+    trkn = tags.get("trkn")
+    if trkn and trkn[0]:
+        track = str(trkn[0][0] or "")
+        if len(trkn[0]) > 1 and trkn[0][1]:
+            total_tracks = str(trkn[0][1])
+    else:
+        track = _first_str("\xa9trk")
+        if "/" in track:
+            track, _, total_tracks = track.partition("/")
+    diskv = tags.get("disk")
+    if diskv and diskv[0]:
+        disc = str(diskv[0][0] or "")
+        if len(diskv[0]) > 1 and diskv[0][1]:
+            disc_total = str(diskv[0][1])
+    else:
+        disc = _first_str("\xa9disk")
+        if "/" in disc:
+            disc, _, disc_total = disc.partition("/")
+
+    date = _first_str("\xa9day")
 
     return {
-        "title":        str(tags.get("\xa9nam", [""])[0]),
-        "artist":       str(tags.get("\xa9ART", [""])[0]),
-        "album":        str(tags.get("\xa9alb", [""])[0]),
+        "title":        _first_str("\xa9nam"),
+        "artist":       _first_str("\xa9ART"),
+        "album":        _first_str("\xa9alb"),
         "year":         date[:4] if date else "",
-        "track":        track.split("/")[0] if track else "",
-        "total_tracks": track.split("/")[1] if "/" in track else "",
-        "disc":         disc.split("/")[0] if disc else "",
-        "disc_total":   disc.split("/")[1] if "/" in disc else "",
+        "track":        track,
+        "total_tracks": total_tracks,
+        "disc":         disc,
+        "disc_total":   disc_total,
         "genres":       [str(x) for x in tags.get("\xa9gen", [])],
-        "label":        str(tags.get("\xa9pub", [""])[0]),
-        "composer":     str(tags.get("\xa9wrt", [""])[0]),
+        "label":        _first_str("\xa9pub"),
+        "composer":     _first_str("\xa9wrt"),
         "release_id":   "",
         "has_art":      _has_artwork(tags),
     }
@@ -964,33 +1019,41 @@ def _read_generic_tags(audio, empty):
 
 
 def write_tags(path, meta, cover_bytes=None):
-    """Write metadata tags to an audio file (any supported format)."""
+    """Write metadata tags to an audio file (any supported format).
+
+    Dispatch is by container, never by guessing. mutagen's ``ID3.save``
+    writes an ID3v2 header at offset 0 of *whatever file it is given* — for
+    WAV (RIFF) and AIFF (FORM) that prepends the header over the container
+    magic and corrupts the file, and for Ogg-based containers (.opus) it does
+    the same to the OggS header. Those formats are therefore refused (returns
+    False) instead of receiving tags they cannot hold; only containers with a
+    native, mutagen-supported tag type are written.
+    """
     ext = Path(path).suffix.lower()
 
     if ext == ".mp3":
-        _write_id3_tags(path, meta, cover_bytes)
-    elif ext in (".flac",):
-        _write_flac_tags(path, meta, cover_bytes)
-    elif ext in (".ogg", ".oga"):
-        _write_vorbis_tags(path, meta, cover_bytes)
-    elif ext in (".m4a", ".mp4"):
-        _write_mp4_tags(path, meta, cover_bytes)
-    elif ext in (".wav",):
-        _write_id3_tags(path, meta, cover_bytes)
-    elif ext in (".aiff", ".aif"):
-        _write_id3_tags(path, meta, cover_bytes)
-    else:
-        _write_id3_tags(path, meta, cover_bytes)
+        return _write_id3_tags(path, meta, cover_bytes)
+    if ext == ".flac":
+        return _write_flac_tags(path, meta, cover_bytes)
+    if ext in (".ogg", ".oga"):
+        return _write_vorbis_tags(path, meta, cover_bytes)
+    if ext == ".opus":
+        return _write_opus_tags(path, meta, cover_bytes)
+    if ext in (".m4a", ".mp4"):
+        return _write_mp4_tags(path, meta, cover_bytes)
+    # .wav/.aiff/.aif (RIFF/FORM), .ape, .wma, anything else: no safe native
+    # tag writer — refuse rather than corrupt.
+    return False
 
 
 def _write_id3_tags(path, meta, cover_bytes=None):
-    """Write ID3 tags to MP3/WAV/AIFF files."""
+    """Write ID3 tags to MP3 files (the only ID3-native container we write)."""
     try:
         tags = ID3(path)
     except ID3NoHeaderError:
         tags = ID3()
     except Exception:
-        return
+        return False
 
     def s(k, cls, v):
         if v:
@@ -1046,6 +1109,7 @@ def _write_id3_tags(path, meta, cover_bytes=None):
                       text=meta["_lyrics_plain"]))
 
     tags.save(path)
+    return True
 
 
 def _write_flac_tags(path, meta, cover_bytes=None):
@@ -1053,7 +1117,7 @@ def _write_flac_tags(path, meta, cover_bytes=None):
     try:
         audio = FLAC(path)
     except Exception:
-        return
+        return False
 
     tags = audio.tags
     if tags is None:
@@ -1105,14 +1169,30 @@ def _write_flac_tags(path, meta, cover_bytes=None):
         audio.add_picture(pic)
 
     audio.save(path)
+    return True
 
 
 def _write_vorbis_tags(path, meta, cover_bytes=None):
     """Write Vorbis comments to OGG files."""
+    return _write_vorbis_comments(path, meta, cover_bytes, OggVorbis)
+
+
+def _write_opus_tags(path, meta, cover_bytes=None):
+    """Write Vorbis comments to Opus-in-Ogg files.
+
+    Opus uses the same Vorbis comment container as OGG Vorbis — the old code
+    had no branch for it and fell through to the ID3 writer, which prepended
+    an ID3v2 header to an OggS container and corrupted the file.
+    """
+    return _write_vorbis_comments(path, meta, cover_bytes, OggOpus)
+
+
+def _write_vorbis_comments(path, meta, cover_bytes, file_cls):
+    """Shared Vorbis-comment writer for OggVorbis and OggOpus containers."""
     try:
-        audio = OggVorbis(path)
+        audio = file_cls(path)
     except Exception:
-        return
+        return False
 
     tags = audio.tags
     if tags is None:
@@ -1148,7 +1228,7 @@ def _write_vorbis_tags(path, meta, cover_bytes=None):
     if meta.get("label"):    tags["label"]    = [meta["label"]]
     if meta.get("composer"): tags["composer"] = [meta["composer"]]
 
-    # OGG stores plain lyrics; synced LRC stored as-is in "lyrics" tag
+    # Vorbis containers store lyrics (plain or synced LRC) in "lyrics"
     if meta.get("_lyrics_synced"):
         tags["lyrics"] = [meta["_lyrics_synced"]]
     elif meta.get("_lyrics_plain"):
@@ -1164,6 +1244,7 @@ def _write_vorbis_tags(path, meta, cover_bytes=None):
         tags["METADATA_BLOCK_PICTURE"] = [b64_data]
 
     audio.save(path)
+    return True
 
 
 def _write_mp4_tags(path, meta, cover_bytes=None):
@@ -1171,12 +1252,21 @@ def _write_mp4_tags(path, meta, cover_bytes=None):
     try:
         audio = MP4(path)
     except Exception:
-        return
+        return False
 
     if audio.tags is None:
         audio.add_tags()
 
     tags = audio.tags
+
+    # Wipe the managed atoms first so stale values never survive an enrichment
+    # run — the same semantics as the FLAC/OGG writers. ``covr`` is NOT wiped:
+    # embedded artwork is only ever added/replaced below, never dropped.
+    for key in ("\xa9nam", "\xa9ART", "\xa9alb", "\xa9day",
+                "trkn", "\xa9trk", "disk", "\xa9disk",
+                "\xa9gen", "\xa9pub", "\xa9wrt", "\xa9lyr"):
+        if key in tags:
+            del tags[key]
 
     if meta.get("title"):    tags["\xa9nam"] = [meta["title"]]
     if meta.get("artist"):   tags["\xa9ART"] = [meta["artist"]]
@@ -1186,12 +1276,20 @@ def _write_mp4_tags(path, meta, cover_bytes=None):
     trck = meta.get("track", "")
     ttrc = meta.get("total_tracks", "")
     if trck:
-        tags["\xa9trk"] = [f"{trck}/{ttrc}" if ttrc else trck]
+        # Native numeric atom — what players actually read. Non-numeric track
+        # values fall back to the string atom.
+        if trck.isdigit():
+            tags["trkn"] = [(int(trck), int(ttrc) if ttrc.isdigit() else 0)]
+        else:
+            tags["\xa9trk"] = [f"{trck}/{ttrc}" if ttrc else trck]
 
     disc = meta.get("disc", "")
     dtot = meta.get("disc_total", "")
     if disc:
-        tags["\xa9disk"] = [f"{disc}/{dtot}" if dtot else disc]
+        if disc.isdigit():
+            tags["disk"] = [(int(disc), int(dtot) if dtot.isdigit() else 0)]
+        else:
+            tags["\xa9disk"] = [f"{disc}/{dtot}" if dtot else disc]
 
     genres = meta.get("genres", [])
     if genres:
@@ -1200,7 +1298,7 @@ def _write_mp4_tags(path, meta, cover_bytes=None):
     if meta.get("label"):    tags["\xa9pub"] = [meta["label"]]
     if meta.get("composer"): tags["\xa9wrt"] = [meta["composer"]]
 
-    # MP4 stores plain lyrics; synced LRC stored as-is
+    # MP4 stores lyrics (plain or synced LRC) in \xa9lyr
     if meta.get("_lyrics_synced"):
         tags["\xa9lyr"] = [meta["_lyrics_synced"]]
     elif meta.get("_lyrics_plain"):
@@ -1210,11 +1308,19 @@ def _write_mp4_tags(path, meta, cover_bytes=None):
         tags["covr"] = [MP4Cover(cover_bytes, imageformat=MP4Cover.FORMAT_JPEG)]
 
     audio.save(path)
+    return True
 
 
 # ── Filesystem ──────────────────────────────────────────────────────────────────────────
 
 SAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+# Windows refuses these as file/folder names regardless of extension.
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 
 # A leading "NN -" / "NN." / "NN)" / "NN—" track-number prefix that rips and
 # taggers often bake into the TITLE tag or the filename stem. The real album
@@ -1287,7 +1393,14 @@ def _clean_title(value):
 def safe(name, maxlen=None):
     if maxlen is None:
         maxlen = _cfg["filename_max_length"]
-    return (SAFE_RE.sub("_", str(name)).strip(". ") or "Unknown")[:maxlen]
+    out = SAFE_RE.sub("_", str(name)).strip(". ") or "Unknown"
+    out = out[:maxlen].rstrip(". ") or "Unknown"
+    # A Windows reserved device name (CON, NUL, COM1, …) is unusable even with
+    # an extension ("CON.mp3" still fails) — prefix it so the file can exist.
+    stem = out.partition(".")[0].upper()
+    if stem in _WINDOWS_RESERVED:
+        out = "_" + out
+    return out
 
 def normalize_album_key(folder_name):
     """Unicode-safe album folder key (see matching.normalize_album_key)."""
@@ -1778,8 +1891,11 @@ def process_file(path, dst, opts, stats, log_cb=None):
     )
     if opts.get("write_tags", True) and has_new_data:
         try:
-            write_tags(dest, meta, cover_bytes=cover_bytes)
-            jour("tag", src=path, dest=dest)
+            if write_tags(dest, meta, cover_bytes=cover_bytes):
+                jour("tag", src=path, dest=dest)
+            else:
+                log(f"  ! No tag writer for {Path(dest).suffix or 'this file'} — "
+                    f"tags left as-is")
         except Exception as e:
             log(f"  ! Tag write failed: {e}")
             stats["errors"] += 1

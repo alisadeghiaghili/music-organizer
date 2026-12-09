@@ -6,6 +6,8 @@ Usage: python music_organizer_cli.py [SOURCE] [OUTPUT] [OPTIONS]
 """
 
 import os, sys, argparse, threading
+from pathlib import Path
+
 from music_core import collect_mp3s, process_file, merge_duplicate_albums, merge_duplicate_artists, fpcalc_status
 from fpcalc_installer import download_fpcalc
 
@@ -162,7 +164,9 @@ def _check_keyboard():
             if msvcrt.kbhit():
                 key = msvcrt.getch().decode("utf-8", errors="ignore").lower()
                 _handle_key(key)
-            threading.Event().wait(0.1)
+            # Wait on the *shared* stop flag — allocating a fresh Event each
+            # iteration and waiting on it never observed a stop request.
+            _stop_flag.wait(0.1)
     else:
         # POSIX (macOS / Linux): use select on stdin
         import select, tty, termios
@@ -199,10 +203,11 @@ def _handle_key(key):
 # ── main run ──────────────────────────────────────────────────────────────────
 
 def run(src, dst, opts, verbose=False, do_merge=True):
-    global _pause_event, _stop_flag
-    _pause_event = threading.Event()
+    # Reset the shared events in place. Re-binding fresh Event objects to the
+    # module globals (the old behaviour) left any already-started keyboard
+    # listener watching the *previous* generation's objects.
     _pause_event.set()
-    _stop_flag = threading.Event()
+    _stop_flag.clear()
 
     if not os.path.isdir(src):
         cprint(f"[red]Error:[/red] not found: {src}")
@@ -368,6 +373,17 @@ def interactive():
 from music_organizer import __version__
 
 def main():
+    # Legacy Windows consoles default to cp1252 and crash with
+    # UnicodeEncodeError on the 🎸 in the help text (or on any non-ASCII
+    # song/artist name in the results table). Keep the stream's encoding but
+    # replace unencodable characters so output degrades to '?' instead of
+    # killing the run.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
     p = argparse.ArgumentParser(
         prog="music_organizer",
         description="\U0001f3b8 Music Organizer \u2014 organize your music library",
@@ -398,7 +414,12 @@ Examples:
 
     if args.install_deps:
         import subprocess
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", "requirements.txt", "-q"])
+        # Resolve requirements.txt next to this module; fall back to the cwd
+        # for source checkouts where the module was imported from elsewhere.
+        req = Path(__file__).resolve().parent / "requirements.txt"
+        if not req.exists():
+            req = Path("requirements.txt")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", str(req), "-q"])
         print("Done.")
         return
 

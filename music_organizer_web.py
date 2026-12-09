@@ -19,7 +19,11 @@ import sys
 import threading
 from pathlib import Path
 
-import webview
+# NOTE: ``webview`` is imported lazily (inside pick_folder/main), not at module
+# top. The module-level import made this file unimportable — and therefore
+# untestable — on headless machines without the webview runtime, which is how
+# the _done() callback signature bug (done_cb invoked with a path argument,
+# callback declared without one) survived review: every test job skipped it.
 
 from music_core import (
     collect_audio_files,
@@ -211,6 +215,7 @@ class Api:
 
     # -- folder picker --
     def pick_folder(self):
+        import webview
         for w in webview.windows:
             try:
                 return w.create_file_dialog(webview.FOLDER_DIALOG)
@@ -224,16 +229,23 @@ class Api:
             return
 
         def _run():
-            self._fp = "downloading"
+            self._set(fp="downloading")
             self._logmsg("🎼 Installing audio fingerprinting…")
 
-            def _done():
+            def _done(path):
+                # download_fpcalc invokes done_cb with the installed binary's
+                # path. The old zero-arg signature raised TypeError inside the
+                # installer's try block, which reported a successful install
+                # as a failure.
                 st, _ = fpcalc_status()
-                self._fp = st if st == "ok" else "ok"
-                self._logmsg("✓ Audio fingerprinting ready")
+                self._set(fp="ok" if st == "ok" else "failed")
+                if st == "ok":
+                    self._logmsg(f"✓ Audio fingerprinting ready ({path})")
+                else:
+                    self._logmsg("✗ fpcalc not found after install")
 
             def _err(e):
-                self._fp = "failed"
+                self._set(fp="failed")
                 self._logmsg(f"✗ Fingerprinting install failed: {e}")
 
             try:
@@ -696,6 +708,8 @@ window.addEventListener("pywebviewready", ()=>{
 
 
 def main():
+    import webview
+
     api = Api()
     # Match the window background to the resolved theme so there's no white/dark
     # flash before the webview page paints.
